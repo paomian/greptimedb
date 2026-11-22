@@ -372,6 +372,39 @@ impl SparsePrimaryKeyCodec {
     {
         for (tag_column_id, tag_value) in row {
             let value_len = tag_value.len();
+            if value_len == 1 {
+                let mut bytes = [0; 15];
+                bytes[..4].copy_from_slice(&tag_column_id.to_be_bytes());
+                bytes[4] = 1;
+                bytes[5] = 1;
+                bytes[6] = tag_value[0];
+                bytes[14] = 1;
+                buffer.extend_from_slice(&bytes);
+                continue;
+            }
+            if (1..=8).contains(&value_len) {
+                let mut bytes = [0; 15];
+                bytes[..4].copy_from_slice(&tag_column_id.to_be_bytes());
+                bytes[4] = 1;
+                bytes[5] = 1;
+                bytes[6..6 + value_len].copy_from_slice(tag_value);
+                bytes[14] = value_len as u8;
+                buffer.extend_from_slice(&bytes);
+                continue;
+            }
+            // Store both eight-byte groups with a single append.
+            if (9..=16).contains(&value_len) {
+                let mut bytes = [0; 24];
+                bytes[..4].copy_from_slice(&tag_column_id.to_be_bytes());
+                bytes[4] = 1;
+                bytes[5] = 1;
+                bytes[6..14].copy_from_slice(&tag_value[..8]);
+                bytes[14] = 9;
+                bytes[15..15 + value_len - 8].copy_from_slice(&tag_value[8..]);
+                bytes[23] = (value_len - 8) as u8;
+                buffer.extend_from_slice(&bytes);
+                continue;
+            }
             buffer.reserve(6 + value_len.div_ceil(8) * 9);
             buffer.put_u32(tag_column_id);
             buffer.put_u8(1);
@@ -886,8 +919,11 @@ mod tests {
     fn raw_encoding_matches_serde_at_chunk_boundaries() {
         let codec = SparsePrimaryKeyCodec::schemaless();
         let mut actual = Vec::new();
-        for len in [0, 7, 8, 9, 15, 16, 17, 1024] {
-            let label = "x".repeat(len);
+        let cases = (0..=24)
+            .chain([127, 128, 1024])
+            .map(|len| "x".repeat(len))
+            .chain(["牆", "😀😀", "\0a\0b"].into_iter().map(str::to_owned));
+        for label in cases {
             let mut expected = Vec::new();
             codec.encode_internal(42, 7, &mut expected).unwrap();
             codec
@@ -898,7 +934,7 @@ mod tests {
             codec
                 .encode_raw_tag_value([(1, label.as_bytes())].into_iter(), &mut actual)
                 .unwrap();
-            assert_eq!(actual, expected, "label length {len}");
+            assert_eq!(actual, expected, "label {label:?}");
         }
     }
 
