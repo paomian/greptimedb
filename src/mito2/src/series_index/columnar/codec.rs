@@ -17,6 +17,8 @@
 use std::collections::HashMap;
 use std::io::Read;
 
+use mito_codec::row_converter::sparse::SparseLabel;
+
 use crate::error::Result;
 use crate::series_index::columnar::{invalid, require, unsupported};
 
@@ -322,14 +324,73 @@ pub(super) struct DictionaryBuilder {
     codes: Vec<u8>,
     rows: usize,
     present: usize,
+    cache: Vec<(Vec<u8>, u32)>,
 }
 
 impl DictionaryBuilder {
+    const CACHE_SLOTS: usize = 64;
+
+    fn cache_slot(&self, encoded: &[u8]) -> usize {
+        if self.cache.len() == Self::CACHE_SLOTS
+            && let (Some(first), Some(last)) = (encoded.first_chunk(), encoded.last_chunk())
+        {
+            let hash = u64::from_le_bytes(*first)
+                .wrapping_add(u64::from_le_bytes(*last))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            (hash >> (64 - Self::CACHE_SLOTS.ilog2())) as usize
+        } else {
+            0
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cache_slots(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Repeated values can reuse their code without unchunking, validating
+    /// UTF-8 or hashing again. Only cache values after a successful decode.
+    pub(super) fn append_label(
+        &mut self,
+        row: usize,
+        label: SparseLabel<'_>,
+        scratch: &mut Vec<u8>,
+    ) -> mito_codec::error::Result<()> {
+        let encoded = label.encoded();
+        let mut slot = self.cache_slot(encoded);
+        if let Some((bytes, code)) = self.cache.get(slot)
+            && encoded == bytes
+        {
+            self.push_code(row, *code);
+        } else if let Some(value) = label.decode(scratch)? {
+            let code = self.append(row, value);
+            // Bound the additional memory per column even for very large labels.
+            if encoded.len() <= 256 {
+                if self.cache.is_empty() {
+                    self.cache = vec![(encoded.to_vec(), code)];
+                    return Ok(());
+                }
+                // Keep rare tags at one slot. Charge at least one non-null
+                // occurrence per slot before growing a nonconstant column.
+                if self.cache.len() == 1
+                    && self.present >= Self::CACHE_SLOTS
+                    && self.lookup.len() > 1
+                {
+                    self.cache.resize_with(Self::CACHE_SLOTS, Default::default);
+                    slot = self.cache_slot(encoded);
+                }
+                let entry = &mut self.cache[slot];
+                entry.0.clear();
+                entry.0.extend_from_slice(encoded);
+                entry.1 = code;
+            }
+        }
+        Ok(())
+    }
+
     /// The writer visits each tag at most once per row. The block row limit
     /// bounds both the number of dictionary entries and the code width.
-    pub(super) fn append(&mut self, row: usize, value: &str) {
-        debug_assert!(row >= self.rows);
-        self.codes.resize(self.codes.len() + row - self.rows, 0);
+    pub(super) fn append(&mut self, row: usize, value: &str) -> u32 {
         let code = if let Some(&code) = self.lookup.get(value) {
             code
         } else {
@@ -339,6 +400,13 @@ impl DictionaryBuilder {
             put_string(&mut self.entries, value);
             code
         };
+        self.push_code(row, code);
+        code
+    }
+
+    fn push_code(&mut self, row: usize, code: u32) {
+        debug_assert!(row >= self.rows);
+        self.codes.resize(self.codes.len() + row - self.rows, 0);
         put_varint(&mut self.codes, u64::from(code));
         self.rows = row + 1;
         self.present += 1;
@@ -375,6 +443,9 @@ impl DictionaryBuilder {
     }
 
     pub(super) fn clear(&mut self) {
+        for (bytes, _) in &mut self.cache {
+            bytes.clear();
+        }
         self.lookup.clear();
         self.entries.clear();
         self.codes.clear();
@@ -383,7 +454,9 @@ impl DictionaryBuilder {
     }
 
     pub(super) fn capacity_bytes(&self) -> usize {
-        self.entries.capacity()
+        self.cache.capacity() * size_of::<(Vec<u8>, u32)>()
+            + self.cache.iter().map(|(v, _)| v.capacity()).sum::<usize>()
+            + self.entries.capacity()
             + self.codes.capacity()
             + self.lookup.capacity() * size_of::<(Box<str>, u32)>()
     }

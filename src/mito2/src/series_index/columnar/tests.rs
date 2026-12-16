@@ -2185,3 +2185,190 @@ async fn schema_evolution_rejects_non_nullable_and_renamed_tags() {
         "{error}"
     );
 }
+
+#[test]
+fn cached_codes_check_the_whole_label_and_expire_at_block_boundaries() {
+    use mito_codec::row_converter::SparseOffsetsCache;
+    use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
+
+    let meta = metadata();
+    let mut builder = codec::DictionaryBuilder::default();
+    let mut scratch = Vec::new();
+    let mut offsets = SparseOffsetsCache::new();
+    // Equal encoded ends select the same cache slot, even with different middles.
+    let a = "shared-prefix-a-shared-suffix";
+    let b = "shared-prefix-b-shared-suffix";
+    for labels in [[a, b, a, a, b], [b, a, b, b, a]] {
+        // Reach promotion on the second cached value in the first block.
+        for row in 0..62 {
+            builder.append(row, labels[0]);
+        }
+        for (i, label) in labels.iter().enumerate() {
+            let row = i + 62;
+            let key = new_sparse_primary_key(&[label], &meta, 1, row as u64);
+            SparsePrimaryKeyView::new(&key, &mut offsets)
+                .unwrap()
+                .visit_labels(|_, value| builder.append_label(row, value, &mut scratch))
+                .unwrap();
+        }
+        let mut bytes = Vec::new();
+        assert_eq!(builder.cache_slots(), 64);
+        let rows = 62 + labels.len();
+        builder.encode(rows, &mut bytes).unwrap();
+        let dictionary = codec::decode_dictionary(&bytes, rows).unwrap();
+        assert_eq!(dictionary.codes[62..], [1, 2, 1, 1, 2]);
+        for (label, code) in labels.iter().zip(dictionary.codes.into_iter().skip(62)) {
+            assert_eq!(dictionary.values[code as usize].as_deref(), Some(*label));
+        }
+        builder.clear();
+    }
+}
+
+#[test]
+fn sparse_columns_delay_cache_growth_and_hit_the_promoting_value() {
+    use mito_codec::row_converter::SparseOffsetsCache;
+    use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
+
+    let meta = metadata();
+    let mut builder = codec::DictionaryBuilder::default();
+    let mut scratch = Vec::new();
+    let mut offsets = SparseOffsetsCache::new();
+    for row in 0..65 {
+        let label = if matches!(row, 1 | 63 | 64) { "b" } else { "a" };
+        let key = new_sparse_primary_key(&[label], &meta, 1, row as u64);
+        scratch.clear();
+        SparsePrimaryKeyView::new(&key, &mut offsets)
+            .unwrap()
+            .visit_labels(|_, value| builder.append_label(row, value, &mut scratch))
+            .unwrap();
+        assert_eq!(builder.cache_slots(), if row < 63 { 1 } else { 64 });
+        if row == 64 {
+            // A hit on the just-promoted value skips decoding into scratch.
+            assert!(scratch.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn sparse_blocks_reset_ordinals_and_backfill_late_tags() {
+    use mito_codec::row_converter::SparsePrimaryKeyCodec;
+    let codec = SparsePrimaryKeyCodec::schemaless();
+    let key = |table, tsid, tags: &[(u32, &str)]| {
+        let mut key = Vec::new();
+        codec.encode_internal(table, tsid, &mut key).unwrap();
+        codec
+            .encode_raw_tag_value(tags.iter().map(|(id, s)| (*id, s.as_bytes())), &mut key)
+            .unwrap();
+        key
+    };
+    // The first builder moves from tag_1 to tag_0. The final two
+    // rows activate tag_0 after tag_1 in the opposite ordinal order.
+    let keys = [
+        key(1, 1, &[(1, "same")]),
+        key(2, 1, &[(0, "other")]),
+        key(2, 2, &[(0, "same")]),
+        key(2, 3, &[(1, "")]),
+        key(2, 4, &[(0, "last"), (1, "same")]),
+    ];
+    let format = ColumnarSeriesFormat {
+        block_rows: 2,
+        ..Default::default()
+    };
+    let store = store();
+    let file = entry();
+    let mut writer = format
+        .narthex_writer(metadata(), store.clone(), file.file_id, &region_dir())
+        .unwrap();
+    for k in &keys {
+        writer.append_key(k, 1).await.unwrap();
+        writer.append_key(k, 2).await.unwrap();
+    }
+    let handle = finished_file(file, writer.finish().await.unwrap());
+    let reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
+        .await
+        .unwrap();
+    let mut stream = reader.read_full_keys();
+    for k in &keys {
+        let (actual, count) = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(actual.bytes(), k);
+        assert_eq!(count, 3);
+    }
+    assert!(stream.try_next().await.unwrap().is_none());
+    let result = reader
+        .read(request(&["tag_0", "tag_1"]))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(result.len(), 3);
+    let values = |col| {
+        result
+            .iter()
+            .flat_map(|b| {
+                b.column(col)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        values(0),
+        [None, Some("other"), Some("same"), None, Some("last")]
+    );
+    assert_eq!(
+        values(1),
+        [Some("same"), None, None, Some(""), Some("same")]
+    );
+}
+
+#[tokio::test]
+async fn oversized_series_stays_in_its_own_block() {
+    let meta = metadata();
+    let huge = "a".repeat(8 * 1024 * 1024);
+    let keys = [
+        new_sparse_primary_key(&["before"], &meta, 1, 1),
+        new_sparse_primary_key(&[&huge], &meta, 1, 2),
+        new_sparse_primary_key(&["after"], &meta, 1, 3),
+    ];
+    let obj = store();
+    let format = ColumnarSeriesFormat::default();
+    let handle = build(&format, &obj, &[batch(&keys, false, 0)]).await;
+    let reader = format.reader(obj, handle).await.unwrap();
+    let batches = reader
+        .read(request(&[TSID_COLUMN]))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        batches.iter().map(|b| b.num_rows()).collect::<Vec<_>>(),
+        [1, 1, 1]
+    );
+}
+
+#[tokio::test]
+async fn missing_tags_share_one_null_array_per_batch() {
+    let obj = store();
+    let meta = metadata();
+    let format = ColumnarSeriesFormat::default();
+    let keys = [
+        new_sparse_primary_key(&[], &meta, 1, 1),
+        new_sparse_primary_key(&[], &meta, 1, 2),
+        new_sparse_primary_key(&[""], &meta, 2, 1),
+    ];
+    let handle = build(&format, &obj, &[batch(&keys, false, 0)]).await;
+    let reader = format.reader(obj, handle).await.unwrap();
+    let batches = reader
+        .read(request(&["tag_0", "tag_1"]))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches.len(), 2);
+    assert!(Arc::ptr_eq(batches[0].column(0), batches[0].column(1)));
+    assert_eq!(batches[0].column(0).null_count(), 2);
+    assert_eq!(batches[1].column(0).null_count(), 0);
+    assert_eq!(batches[1].column(1).null_count(), 1);
+}
