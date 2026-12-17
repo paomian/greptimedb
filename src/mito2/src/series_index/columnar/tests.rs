@@ -2910,19 +2910,25 @@ async fn sparse_blocks_reset_ordinals_and_backfill_late_tags() {
     let mut writer = format
         .narthex_writer(metadata(), store.clone(), file.file_id, &region_dir())
         .unwrap();
+    let ms = Timestamp::new_millisecond;
+    let range = file.time_range;
     for k in &keys {
-        writer.append_key(k, 1).await.unwrap();
-        writer.append_key(k, 2).await.unwrap();
+        writer.append_key(k, 1, ms(0), ms(0)).await.unwrap();
+        writer
+            .append_key(k, 2, ms(30_000), ms(60_000))
+            .await
+            .unwrap();
     }
     let handle = finished_file(file, writer.finish().await.unwrap());
     let reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
         .await
         .unwrap();
-    let mut stream = reader.read_full_keys();
+    let mut stream = reader.read_full_keys(range);
     for k in &keys {
-        let (actual, count) = stream.try_next().await.unwrap().unwrap();
+        let (actual, count, min, max) = stream.try_next().await.unwrap().unwrap();
         assert_eq!(actual.bytes(), k);
         assert_eq!(count, 3);
+        assert_eq!((min, max), (ms(0), ms(60_000)));
     }
     assert!(stream.try_next().await.unwrap().is_none());
     let result = reader
