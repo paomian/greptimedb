@@ -27,12 +27,14 @@ use store_api::region_request::PathType;
 use store_api::storage::{FileId, RegionId};
 
 use crate::access_layer::AccessLayer;
+use crate::cache::columnar::NarthexCache;
 use crate::cache::write_cache::WriteCacheRef;
 use crate::compaction::compactor::CompactionRegionBase;
 use crate::error::{InvalidRequestSnafu, Result, SeriesIndexMergeExpiredSnafu};
 use crate::manifest::action::RegionManifest;
 use crate::region::options::RegionOptions;
 use crate::region::parse_partition_expr;
+use crate::series_index::MERGE_FAN_IN_RANGE;
 use crate::sst::FormatType;
 use crate::sst::file::{FileFormat, FileHandle, FileMeta, PartitionExprRef, RegionFileId};
 use crate::sst::file_purger::NoopFilePurger;
@@ -41,7 +43,7 @@ use crate::sst::narthex;
 /// Serialized input of one remote series-index merge attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeriesIndexMergeInput {
-    /// Complete manifest entries of the four source indexes.
+    /// Complete manifest entries of the source indexes selected by the datanode.
     pub inputs: Vec<FileMeta>,
     /// Schema version expected by the Datanode snapshot.
     pub expected_schema_version: u64,
@@ -175,7 +177,7 @@ pub(crate) async fn write_merged_series_index(
     // A merged series file holds labels only, so the merge neither reads nor writes a sidecar.
     let Some(mut new_index) = narthex::merge_series(
         layer,
-        cache,
+        NarthexCache::maintenance(cache).as_ref(),
         metadata,
         inputs,
         output_file_id,
@@ -237,11 +239,15 @@ pub(crate) fn validate_merge_input(
             reason: "Series-index merge output file id is already in the manifest",
         }
     );
+    // The datanode picks the group. The executor need not have the same environment.
     ensure!(
-        input.inputs.len() == crate::series_index::MERGE_FAN_IN,
+        MERGE_FAN_IN_RANGE.contains(&input.inputs.len()),
         InvalidRequestSnafu {
             region_id: target_region_id,
-            reason: "Series-index merge requires exactly four inputs",
+            reason: format!(
+                "Series-index merge input count {} is outside {MERGE_FAN_IN_RANGE:?}",
+                input.inputs.len()
+            ),
         }
     );
     let scope: Option<PartitionExprRef> =
@@ -255,7 +261,7 @@ pub(crate) fn validate_merge_input(
                 && file.region_id.table_id() == target_region_id.table_id(),
             InvalidRequestSnafu {
                 region_id: target_region_id,
-                reason: "Series-index merge inputs must be four unique same-table files",
+                reason: "Series-index merge inputs must be unique same-table files",
             }
         );
         ensure!(

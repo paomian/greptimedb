@@ -37,7 +37,7 @@ use store_api::metadata::ColumnMetadata;
 use store_api::region_request::PathType;
 use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId, SequenceNumber};
 
-use crate::access_layer::AccessLayerRef;
+use crate::access_layer::{AccessLayerRef, TempFileCleaner};
 use crate::cache::CacheManagerRef;
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::region::options::IndexOptions;
@@ -420,6 +420,11 @@ pub struct FileMeta {
     /// read guarantee rather than a statement about the encoded bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_sequence_provenance: Option<RowSequenceProvenance>,
+    /// Sequence that every row of a copied Narthex file had in the source region, if it was
+    /// not the encoded one. It only orders row versions: unlike [`Self::sequence`], it says
+    /// nothing about when this region admitted the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_row_sequence: Option<NonZeroU64>,
     /// Physical encoding, omitted for legacy Parquet files.
     #[serde(default, skip_serializing_if = "FileFormat::is_parquet")]
     pub format: FileFormat,
@@ -507,6 +512,9 @@ impl Debug for FileMeta {
         if let Some(provenance) = &self.row_sequence_provenance {
             debug_struct.field("row_sequence_provenance", provenance);
         }
+        if let Some(sequence) = &self.copied_row_sequence {
+            debug_struct.field("copied_row_sequence", sequence);
+        }
         if self.primary_key_min.is_some() || self.primary_key_max.is_some() {
             debug_struct
                 .field(
@@ -568,6 +576,9 @@ pub struct ColumnIndexMetadata {
 }
 
 /// A configured JSON path index that could not be built for this SST.
+///
+/// An empty `path` marks a whole-column native full-text index skipped because the
+/// SST's data exceeded the native index limits in effect when it was indexed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonPathIndexSkip {
     pub column_id: ColumnId,
@@ -778,6 +789,8 @@ impl FileMeta {
     ///   for the same column, path, and index type.
     /// - When the configuration requires Bloom full-text indexing, a built index must meet the
     ///   minimum Bloom format version, even if the SST also records a skip for that target.
+    /// - A native full-text index is not satisfied by a Bloom index that records its version.
+    /// - A whole-column skip satisfies only a native full-text index.
     /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
     ///   A skip left over from a removed configuration is harmless.
     pub fn is_index_consistent_with_region(
@@ -812,6 +825,8 @@ impl FileMeta {
                                    inverted: bool,
                                    fulltext: Option<&FulltextOptions>,
                                    skipping: bool| {
+                let native = fulltext
+                    .is_some_and(|opts| opts.enable && opts.backend != FulltextBackend::Bloom);
                 let fulltext_version = fulltext.filter(|opts| opts.enable).map(|opts| {
                     if opts.backend == FulltextBackend::Bloom {
                         FULLTEXT_BLOOM_VERSION
@@ -835,8 +850,21 @@ impl FileMeta {
                             .map(|index| index.fulltext_bloom_version),
                     };
                     match version {
-                        Some(version) if version >= required => continue,
+                        // Only Bloom indexes record a version; the native reader cannot use them.
+                        Some(version)
+                            if version >= required
+                                && !(native && kind == IndexType::FulltextIndex && version > 0) =>
+                        {
+                            continue;
+                        }
                         None if path.is_some_and(|path| skipped.contains(&(id, path, kind))) => {
+                            continue;
+                        }
+                        None if path.is_none()
+                            && native
+                            && kind == IndexType::FulltextIndex
+                            && skipped.contains(&(id, &[], kind)) =>
+                        {
                             continue;
                         }
                         _ => {}
@@ -1589,6 +1617,18 @@ impl UncommittedSsts {
                 );
                 failure = Some(error);
             }
+        }
+        if !file_ids.is_empty() {
+            // An aborted write leaves its temporary file behind.
+            let store = self
+                .cache_manager
+                .as_ref()
+                .and_then(|c| c.write_cache())
+                .map(|c| c.file_cache().local_store())
+                .unwrap_or_else(|| self.access_layer.object_store().clone());
+            TempFileCleaner::new(self.region_id, store)
+                .clean_uncommitted(file_ids.iter().map(|(id, _)| *id))
+                .await;
         }
         delete_files(
             self.region_id,
@@ -2465,5 +2505,21 @@ mod tests {
         // Tantivy indexes carry no bloom version.
         let tantivy = fulltext_column(FulltextBackend::Tantivy);
         assert!(file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        // A column switched from Bloom to native needs a rebuild.
+        assert!(
+            !file_meta(FULLTEXT_BLOOM_VERSION)
+                .is_index_consistent_with_region(&tantivy, &IndexOptions::default())
+        );
+
+        let skipped = FileMeta {
+            json_path_index_skips: vec![JsonPathIndexSkip {
+                column_id: 1,
+                path: Vec::new(),
+                index_type: IndexType::FulltextIndex,
+            }],
+            ..Default::default()
+        };
+        assert!(skipped.is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        assert!(!skipped.is_index_consistent_with_region(&bloom, &IndexOptions::default()));
     }
 }

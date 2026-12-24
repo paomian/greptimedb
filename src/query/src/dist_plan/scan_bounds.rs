@@ -852,10 +852,12 @@ fn literal_is_bounded(value: &ScalarValue) -> bool {
 }
 
 /// Groups `selected_regions` into one batch per target peer in a single $O(R)$ pass over
-/// `physical_table_route.region_routes`, honoring `read_preference`.
+/// `physical_table_route.region_routes`. Only `ReadPreference::Leader` is grouped here;
+/// other preferences return `None` so the caller takes the generic per-region path.
 ///
-/// Returns `None` if `selected_regions` contains duplicates, any selected region is missing from
-/// `physical_table_route` or lacks a peer for `read_preference`, or `deadline` expires.
+/// Returns `None` if `read_preference` is not `ReadPreference::Leader`, `selected_regions`
+/// contains duplicates, any selected region is missing from `physical_table_route` or lacks a
+/// leader peer, or `deadline` expires.
 pub fn group_regions_by_peer_single_route(
     physical_table_route: &PhysicalTableRouteValue,
     selected_regions: &[RegionId],
@@ -864,12 +866,6 @@ pub fn group_regions_by_peer_single_route(
 ) -> Option<BTreeMap<u64, (Peer, Vec<RegionId>)>> {
     if selected_regions.is_empty() {
         return Some(BTreeMap::new());
-    }
-
-    // EE may choose a different replica at execution time. Do not use
-    // leader-only estimates for scans with a different read preference.
-    if read_preference != ReadPreference::Leader {
-        return None;
     }
 
     let mut remaining_by_number: HashMap<u32, RegionId> =
@@ -893,6 +889,12 @@ pub fn group_regions_by_peer_single_route(
             continue;
         };
         if route.is_leader_staging() {
+            return None;
+        }
+        // Only leader reads are resolved on this batched fast path. Any other
+        // read preference (for example follower reads) falls back to the generic
+        // per-region path, which routes it through `RegionQueryHandler`.
+        if !matches!(read_preference, ReadPreference::Leader) {
             return None;
         }
         let peer = route.leader_peer.as_ref()?;
