@@ -33,6 +33,8 @@ mod handle_remap;
 mod handle_tail_replay;
 mod handle_truncate;
 mod handle_write;
+#[cfg(test)]
+pub(crate) mod staging_binding_pause;
 
 #[cfg(test)]
 pub(crate) use handle_catchup::persist_backfilled_metadata_and_notify_if_fenced;
@@ -89,7 +91,9 @@ use crate::request::{
 };
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{LocalScheduler, SchedulerRef};
-use crate::series_index::{SeriesIndexTaskState, spawn_series_index_tasks};
+use crate::series_index::SeriesIndexTaskState;
+use crate::series_index::cache::SeriesIndexCache;
+use crate::series_index::spawn_series_index_tasks;
 use crate::sst::file::RegionFileId;
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::IndexBuildScheduler;
@@ -283,6 +287,7 @@ impl WorkerGroup {
         let inflight_write_bytes = Arc::new(AtomicUsize::new(0));
         let wal = Wal::new(log_store);
 
+        let series_index_cache = build_series_index_cache(&config);
         let workers = (0..config.num_workers)
             .map(|id| {
                 let id_string = id.to_string();
@@ -308,6 +313,7 @@ impl WorkerGroup {
                     flush_receiver: flush_receiver.clone(),
                     plugins: plugins.clone(),
                     schema_metadata_manager: schema_metadata_manager.clone(),
+                    series_index_cache: series_index_cache.clone(),
                     file_ref_manager: file_ref_manager.clone(),
                     partition_expr_fetcher: partition_expr_fetcher.clone(),
                     flush_semaphore: flush_semaphore.clone(),
@@ -614,6 +620,7 @@ impl WorkerGroup {
         let staging_regions = StagingRegionsRef::default();
         let inflight_write_bytes = Arc::new(AtomicUsize::new(0));
         let wal = Wal::new(log_store);
+        let series_index_cache = build_series_index_cache(&config);
         let workers = (0..config.num_workers)
             .map(|id| {
                 #[cfg(test)]
@@ -645,6 +652,7 @@ impl WorkerGroup {
                     flush_receiver: flush_receiver.clone(),
                     plugins: Plugins::new(),
                     schema_metadata_manager: schema_metadata_manager.clone(),
+                    series_index_cache: series_index_cache.clone(),
                     file_ref_manager: file_ref_manager.clone(),
                     partition_expr_fetcher: partition_expr_fetcher.clone(),
                     flush_semaphore: flush_semaphore.clone(),
@@ -770,6 +778,30 @@ pub(crate) fn worker_init_check_delay() -> Duration {
     Duration::from_secs(init_check_delay)
 }
 
+/// Builds the process-wide series index cache.
+///
+/// A cache the configuration cannot honour is disabled with a warning: a write must never fail
+/// because an optimization could not be set up.
+fn build_series_index_cache(config: &MitoConfig) -> Option<Arc<SeriesIndexCache>> {
+    let size = config.experimental_series_index_cache_size.as_bytes() as usize;
+    if size == 0 {
+        return None;
+    }
+    let bucket = config.experimental_series_index_coverage_bucket;
+    let seconds = i64::try_from(bucket.as_secs()).ok();
+    let Some(seconds) = seconds else {
+        warn!("Disable the series index cache: coverage bucket {bucket:?} does not fit in seconds");
+        return None;
+    };
+    match SeriesIndexCache::new(size, seconds, "datanode") {
+        Ok(cache) => Some(cache),
+        Err(error) => {
+            warn!(error; "Disable the series index cache");
+            None
+        }
+    }
+}
+
 /// Constructs the shared registry for region creation and index maintenance.
 fn index_registry(
     config: &MitoConfig,
@@ -804,6 +836,7 @@ struct WorkerStarter<S> {
     flush_receiver: watch::Receiver<()>,
     plugins: Plugins,
     schema_metadata_manager: SchemaMetadataManagerRef,
+    series_index_cache: Option<Arc<SeriesIndexCache>>,
     file_ref_manager: FileReferenceManagerRef,
     partition_expr_fetcher: PartitionExprFetcherRef,
     flush_semaphore: Arc<Semaphore>,
@@ -846,6 +879,7 @@ impl<S: LogStore> WorkerStarter<S> {
             self.plugins.clone(),
             self.config.gc.unknown_file_lingering_time,
             self.series_dispatch_semaphore.clone(),
+            self.series_index_cache.clone(),
         );
         let now = self.time_provider.current_time_millis();
         let id_string = self.id.to_string();
@@ -908,6 +942,7 @@ impl<S: LogStore> WorkerStarter<S> {
             region_edit_queues: RegionEditQueues::default(),
             pending_ddls: PendingDdls::default(),
             schema_metadata_manager: self.schema_metadata_manager,
+            series_index_cache: self.series_index_cache,
             file_ref_manager: self.file_ref_manager.clone(),
             partition_expr_fetcher: self.partition_expr_fetcher,
             flush_semaphore: self.flush_semaphore,
@@ -920,6 +955,7 @@ impl<S: LogStore> WorkerStarter<S> {
             staging_regions: self.staging_regions,
             tail_replays: HashMap::new(),
             deferred_lease_work: HashMap::new(),
+            series_cache_occupancy_task: None,
         };
         let handle = common_runtime::spawn_global(async move {
             worker_thread.run().await;
@@ -1377,6 +1413,8 @@ struct RegionWorkerLoop<S> {
     pending_ddls: PendingDdls,
     /// Database level metadata manager.
     schema_metadata_manager: SchemaMetadataManagerRef,
+    /// Cache of the Narthex series index rows the flush path may omit.
+    series_index_cache: Option<Arc<SeriesIndexCache>>,
     /// Datanode level file references manager.
     file_ref_manager: FileReferenceManagerRef,
     /// Partition expr fetcher used to backfill partition expr on open for compatibility.
@@ -1402,6 +1440,11 @@ struct RegionWorkerLoop<S> {
     /// `sweep_deferred_lease_work` runs then. Close and drop remove it; a catchup that reopens or
     /// replaces the region keeps it.
     deferred_lease_work: HashMap<RegionId, DeferredLeaseWork>,
+    /// Scan of the series index cache table that publishes its gauges, while one is running.
+    ///
+    /// The scan visits every slot, so it runs on the blocking pool instead of the worker's
+    /// request loop, and a periodical check only starts one when the previous scan is done.
+    series_cache_occupancy_task: Option<common_runtime::JoinHandle<()>>,
 }
 
 /// Work a region runs once it is a writable leader with its Leader lease.
@@ -1423,8 +1466,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             if !Arc::ptr_eq(&old, &region) {
                 self.series_index_task_state.cancel_instance(&old);
                 self.series_index_task_state.forget_wake(region.region_id);
+                // A reload, catchup or create opens a region from a manifest this node did not
+                // write, so a window cached against the replaced instance no longer names a row
+                // this region publishes.
+                if let Some(cache) = &self.series_index_cache {
+                    cache.invalidate_owner(crate::series_index::cache::region_owner(
+                        region.region_id,
+                    ));
+                }
             }
             old.deactivate_region_manifest_size_metric();
+            old.deactivate_sst_layout_metrics();
             self.cancel_tail_replay(region.region_id);
         }
 
@@ -1435,6 +1487,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         );
         self.regions.insert_region(region.clone());
         region.activate_region_manifest_size_metric();
+        region.activate_sst_layout_metrics();
         // A create can open an existing region as a writable leader.
         self.maybe_replay_tails(region.region_id);
     }
@@ -1889,6 +1942,23 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         self.last_periodical_check_millis = self.time_provider.current_time_millis();
+
+        // One worker publishes the cache gauges: every worker shares the same cache, and the scan
+        // reads the whole table. It runs on the blocking pool so the request loop keeps going,
+        // and the next check only schedules again once this scan finished.
+        if self.id == 0
+            && let Some(cache) = &self.series_index_cache
+            && self
+                .series_cache_occupancy_task
+                .as_ref()
+                .is_none_or(|task| task.is_finished())
+        {
+            let cache = cache.clone();
+            self.series_cache_occupancy_task =
+                Some(common_runtime::spawn_blocking_global(move || {
+                    cache.refresh_occupancy();
+                }));
+        }
 
         self.wal
             .refresh_flush_candidates(self.last_periodical_check_millis, CHECK_REGION_INTERVAL);

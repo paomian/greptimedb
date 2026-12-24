@@ -866,6 +866,12 @@ pub fn group_regions_by_peer_single_route(
         return Some(BTreeMap::new());
     }
 
+    // EE may choose a different replica at execution time. Do not use
+    // leader-only estimates for scans with a different read preference.
+    if read_preference != ReadPreference::Leader {
+        return None;
+    }
+
     let mut remaining_by_number: HashMap<u32, RegionId> =
         HashMap::with_capacity(selected_regions.len());
     for &region_id in selected_regions {
@@ -889,9 +895,7 @@ pub fn group_regions_by_peer_single_route(
         if route.is_leader_staging() {
             return None;
         }
-        let peer = match read_preference {
-            ReadPreference::Leader => route.leader_peer.as_ref()?,
-        };
+        let peer = route.leader_peer.as_ref()?;
         peer_batches
             .entry(peer.id)
             .or_insert_with(|| (peer.clone(), Vec::new()))

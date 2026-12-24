@@ -244,6 +244,8 @@ pub(crate) fn validate_merge_input(
             reason: "Series-index merge requires exactly four inputs",
         }
     );
+    let scope: Option<PartitionExprRef> =
+        parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
     let mut file_ids = HashSet::with_capacity(input.inputs.len());
     let mut region_file_ids = HashSet::with_capacity(input.inputs.len());
     for file in &input.inputs {
@@ -261,6 +263,13 @@ pub(crate) fn validate_merge_input(
             InvalidRequestSnafu {
                 region_id: target_region_id,
                 reason: "Series-index merge input is not a complete Narthex series index",
+            }
+        );
+        ensure!(
+            file.partition_expr == scope,
+            InvalidRequestSnafu {
+                region_id: target_region_id,
+                reason: "Series-index merge input partition scope does not match the target",
             }
         );
         ensure!(
@@ -339,6 +348,14 @@ where
         InvalidRequestSnafu {
             region_id: target_region_id,
             reason: "Series-index merge output time range does not cover its inputs",
+        }
+    );
+    let scope = parse_partition_expr(manifest.metadata.partition_expr.as_deref())?.map(Into::into);
+    ensure!(
+        new_index.partition_expr == scope,
+        InvalidRequestSnafu {
+            region_id: target_region_id,
+            reason: "Series-index merge output has an unexpected partition scope",
         }
     );
     // A merged series file describes labels only, so it never advertises a sidecar.

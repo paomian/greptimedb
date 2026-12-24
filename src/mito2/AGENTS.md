@@ -154,6 +154,16 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 
 - Narthex L0 flush publishes samples and their series indexes in one edit. Sample compaction and series merging rewrite separate files. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
 
+- A Narthex flush may omit an index row when a published index already covers it
+  (`series_index/cache.rs`). Readers discover persisted series only through the
+  index, so this is safe only while three rules hold: entries are installed after
+  the edit that publishes the row is applied (`commit_written`), every path that
+  deletes or replaces an index invalidates the owning window (`invalidate_owner`,
+  `invalidate_buckets`, and `register_region` / `handle_region_sync` for a replaced
+  region instance), and a part's retry record (`UncommittedSsts::track_series_index_record`)
+  never outlives the file it names. Cache entries are scoped by the routing version,
+  so a partition change retires them without an explicit invalidation.
+
 - Flat batches end with the time index, `__primary_key`, `__sequence`, and
   `__op_type`, and readers find them by position (`sst/parquet/flat_format.rs`).
   An unordered scan's SST batches leave them out when the scan is not
@@ -272,6 +282,24 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Loaded regions have resident compaction state, including `Idle` and handed-off
   DDLs. Publish create/open/catchup results through the worker's `register_region`;
   only close/drop unregisters them. See `compaction/scheduler/state.rs`.
+- Compaction progress (`compaction/progress.rs`, `region.rs`) measures the
+  visible sample SST bytes: the reported share is
+  `l1_bytes / (l0_bytes + l1_bytes)`, and 1 for a region without a visible
+  sample byte. `LevelMeta` keeps its byte total in step with its file map, so the
+  heartbeat path and the gauges read two counters and never scan or sum files;
+  file counts are published beside the bytes because a merge reshards the same
+  data into a different number of files. Per-window detail exists only for the
+  inspection table; it groups files by their maximum timestamp, sums both levels'
+  bytes and counts, and resolves the window width from the installed width, then
+  the effective options, then the inferred level-0 span. Metadata regions
+  (`PathType::Metadata`) stay out of the statistic, the gauges and the inspection
+  scan. The progress gauge and the per-level file/byte gauges are written when
+  the region enters the live map and after an install that changes sample files,
+  a truncate, or a follower overwrite; close, drop and stop remove them.
+  Publication state lives on the region instance, so a replaced instance can
+  neither publish a stale value nor remove its successor's series. Any new path
+  that mutates `LevelMeta.files` must keep its byte total correct. Do not add
+  periodic sweeps or background recomputation for these metrics.
 - Explicit truncate (`worker/handle_truncate.rs`): `All` removes all data;
   `ByTimeRanges` removes fully contained files. Stale compaction results must
   not reinstate truncated inputs.

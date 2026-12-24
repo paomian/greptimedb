@@ -27,6 +27,8 @@ mod batch_catchup_test;
 #[cfg(test)]
 mod batch_open_test;
 #[cfg(test)]
+mod bound_edit_toctou_test;
+#[cfg(test)]
 mod bulk_insert_validation_test;
 #[cfg(test)]
 mod bump_committed_sequence_test;
@@ -139,6 +141,7 @@ use region_hook::RegionHookRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
+use store_api::compaction_progress::{self as compaction_progress, CompactionProgressEntry};
 use store_api::compaction_task::{self, CompactionTaskEntry};
 use store_api::logstore::provider::{KafkaProvider, Provider};
 use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
@@ -756,6 +759,56 @@ impl MitoEngine {
             .await
     }
 
+    /// Publishes region-local Narthex samples and, unless a published index already covers
+    /// them, the series index that describes them.
+    ///
+    /// A missing index is accepted only while the current version holds a series index whose
+    /// time range overlaps the samples; the worker rejects the edit otherwise. Pass the
+    /// partition expression version the rows were routed with.
+    pub async fn ingest_narthex_samples(
+        &self,
+        region_id: RegionId,
+        samples: FileMeta,
+        series_index: Option<FileMeta>,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let Some(index) = series_index else {
+            let invalid = |reason: String| InvalidRequestSnafu { region_id, reason };
+            ensure!(
+                samples.region_id == region_id,
+                invalid(format!(
+                    "File {} belongs to region {}",
+                    samples.file_id, samples.region_id
+                ))
+            );
+            ensure!(
+                matches!(samples.format, FileFormat::NarthexSamples(_)),
+                invalid(format!(
+                    "File {} is not a Narthex samples file",
+                    samples.file_id
+                ))
+            );
+            ensure!(
+                samples.time_range.0 <= samples.time_range.1,
+                invalid(format!(
+                    "File {} has reversed time range {:?}",
+                    samples.file_id, samples.time_range
+                ))
+            );
+            let edit = RegionEdit {
+                files_to_add: vec![samples.into()],
+                ..Default::default()
+            };
+            return self
+                .ingest_edit(region_id, edit, partition_expr_version)
+                .await;
+        };
+        // A pair carries the same pairing rules as a group: the index must be an index, its range
+        // must contain the samples, and no file id may repeat.
+        self.ingest_narthex_group(region_id, vec![samples], index, partition_expr_version)
+            .await
+    }
+
     /// Atomically ingests sample files under a single series index.
     /// The index time range must contain every sample range and may be wider.
     /// The caller supplies exact index coverage and retries with the same file IDs.
@@ -1173,6 +1226,80 @@ impl MitoEngine {
             }
         }
         Ok(entries)
+    }
+
+    /// Lazily emits bounded batches of layout progress.
+    ///
+    /// The scan starts at execution time and walks the live regions through weak
+    /// references, so a slow or cancelled query never pins a closed instance.
+    /// Nodes and regions are pruned before their files are grouped into windows,
+    /// and a batch is yielded as soon as it is full.
+    pub fn scan_compaction_progress(
+        &self,
+        filters: &[Expr],
+        batch_size: usize,
+    ) -> futures::stream::BoxStream<'static, Result<Vec<CompactionProgressEntry>>> {
+        let engine = self.clone();
+        let filters = MetadataFilter::new(filters);
+        Box::pin(async_stream::stream! {
+            let node_id = engine.inner.workers.file_ref_manager().node_id();
+            if !filters.matches(|column| match column {
+                compaction_progress::NODE_ID => Some(ScalarValue::UInt64(node_id)),
+                _ => None,
+            }) {
+                return;
+            }
+            let batch_size = batch_size.max(1);
+            let mut batch = Vec::with_capacity(batch_size);
+            let schema_metadata_manager = engine.inner.workers.schema_metadata_manager().clone();
+            for region in engine.inner.workers.region_weak_refs() {
+                let Some(region) = region.upgrade() else {
+                    continue;
+                };
+                // A replaced instance can outlive its registration, but only the
+                // registered one reports the current layout.
+                match engine.inner.workers.get_region(region.region_id) {
+                    Some(current) if Arc::ptr_eq(&current, &region) => {}
+                    _ => continue,
+                }
+                if !filters.matches(|column| match column {
+                    compaction_progress::REGION_ID => {
+                        Some(ScalarValue::UInt64(Some(region.region_id.as_u64())))
+                    }
+                    compaction_progress::TABLE_ID => {
+                        Some(ScalarValue::UInt32(Some(region.region_id.table_id())))
+                    }
+                    _ => None,
+                }) {
+                    continue;
+                }
+                let entries = match region
+                    .compaction_progress_entries(node_id, &schema_metadata_manager)
+                    .await
+                {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                };
+                for entry in entries {
+                    if !entry.matches(&filters) {
+                        continue;
+                    }
+                    batch.push(entry);
+                    if batch.len() == batch_size {
+                        yield Ok(std::mem::replace(
+                            &mut batch,
+                            Vec::with_capacity(batch_size),
+                        ));
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                yield Ok(batch);
+            }
+        })
     }
 
     /// Lists region info entries of all regions in the engine.

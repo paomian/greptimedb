@@ -347,6 +347,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 .add_files(region.file_purger.clone(), manifest.files.values().cloned())
                 .build();
         region.version_control.overwrite_current(Arc::new(version));
+        // The installed manifest replaces this node's view of the region's series indexes. A
+        // window cached against the old view no longer names a row the region publishes, so it is
+        // dropped rather than allowed to admit a skip.
+        if let Some(cache) = &self.series_index_cache {
+            cache.invalidate_owner(crate::series_index::cache::region_owner(region_id));
+        }
         // Restore last sequence from the manifest.
         if let Some(sequence) = manifest.committed_sequence {
             region.version_control.update_last_sequence(sequence);
@@ -445,6 +451,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Rejected;
         }
 
+        #[cfg(test)]
+        super::staging_binding_pause::pause_before_writability_check(region_id);
+
         if !region.is_writable() || self.scheduler_blocks_region_edits(region_id) {
             if matches!(
                 region.state(),
@@ -479,7 +488,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             mut edit,
             waiters,
             preload_sst_cache,
-            staging_partition_expr: _,
+            staging_partition_expr: staging_binding,
         } = request;
         let ingested_bytes = match prepare_region_edit(&region, &mut edit, kind) {
             Ok(bytes) => bytes,
@@ -495,8 +504,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Completed;
         }
 
+        // A bound edit belongs to the staging session it names: starting it must be a CAS from
+        // `Staging`, so a role cycle that ended that staging rejects the edit instead of
+        // committing it as an ordinary one.
         // Allow retrieving `is_staging` before spawn the edit region task.
-        let is_staging = region.is_staging();
+        let is_staging = staging_binding.is_some() || region.is_staging();
         let expect_state = if is_staging {
             RegionLeaderState::Staging
         } else {
@@ -1211,6 +1223,32 @@ fn prepare_region_edit(
         file.dedup_marker_trusted = !external && file.dedup_marker_trusted;
         true
     });
+    if is_ingest && edit.series_indexes_to_add.is_empty() {
+        // A samples-only ingest relies on an index that is already visible. Rejecting the edit
+        // here keeps rows that no index describes out of the manifest.
+        for file in &edit.files_to_add {
+            let file = file.as_ref();
+            if !matches!(file.format, file::FileFormat::NarthexSamples(_)) {
+                continue;
+            }
+            let covered = current
+                .version
+                .ssts
+                .series_indexes()
+                .values()
+                .any(|index| file::overlaps(&index.time_range(), &file.time_range));
+            snafu::ensure!(
+                covered,
+                crate::error::InvalidRequestSnafu {
+                    region_id,
+                    reason: format!(
+                        "Narthex samples {} overlap no series index ({:?})",
+                        file.file_id, file.time_range
+                    ),
+                }
+            );
+        }
+    }
     if assigns_sequence {
         edit.committed_sequence =
             Some(next_sequence.context(crate::error::InvalidRequestSnafu {
