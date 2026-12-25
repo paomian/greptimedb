@@ -32,7 +32,7 @@ use common_recordbatch::util::ChainedRecordBatchStream;
 use common_recordbatch::{RecordBatchStreamWrapper, SendableRecordBatchStream};
 use common_telemetry::tracing::{self, Instrument};
 use common_telemetry::{debug, warn};
-use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
 use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::{Expr, Volatility};
@@ -902,10 +902,93 @@ impl RegionScanner for SeriesScan {
                 ));
             }
             let schema = preparation.schema.clone();
+            let ranges = self
+                .properties
+                .partitions
+                .first()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if partitions == 1 && prepared::narthex::can_stream_windows(&self.stream_ctx, ranges) {
+                let scan_limit = self.check_scan_limit().map_err(BoxedError::new);
+                let ranges = self
+                    .properties
+                    .partitions
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                let metrics = new_partition_metrics(
+                    &self.stream_ctx,
+                    ctx.explain_verbose,
+                    metrics_set,
+                    partition,
+                    &self.metrics_list,
+                );
+                let early_windows = MetricBuilder::new(metrics_set)
+                    .counter("narthex_prepare_early_windows", partition);
+                let first_chunk_ns = MetricBuilder::new(metrics_set)
+                    .subset_time("narthex_prepare_first_chunk_ns", partition);
+                let window_max_series = MetricBuilder::new(metrics_set)
+                    .gauge("narthex_prepare_window_max_series", partition);
+                let stream_ctx = self.stream_ctx.clone();
+                let labels = label_source.clone();
+                let raw = preparation;
+                let scan_pool = ctx.memory_pool.clone();
+                let stream = try_stream! {
+                    // Starts on the first poll, before the producer spawns, and the first chunk
+                    // clears it, so no later chunk pays for a clock read.
+                    let mut first_chunk_started = Some(Instant::now());
+                    scan_limit?;
+                    let (sender, mut receiver) = mpsc::channel(1);
+                    let producer = common_runtime::spawn_query(prepared::prepare_windows(
+                        stream_ctx,
+                        ranges,
+                        labels.clone(),
+                        raw,
+                        metrics.clone(),
+                        scan_pool,
+                        sender,
+                    ));
+                    let _abort = crate::read::stream::AbortOnDrop(producer.abort_handle());
+                    let mut output_metrics = prepared::OutputMetrics::start(metrics.clone());
+                    while let Some(source) = receiver.recv().await {
+                        early_windows.add(1);
+                        window_max_series.set_max(source.num_series());
+                        let mut reader = source.read_series(0..source.num_series())?;
+                        while let Some(chunk) = reader.try_next().await? {
+                            if let Some(started) = first_chunk_started.take() {
+                                first_chunk_ns.add_duration(started.elapsed());
+                            }
+                            yield chunk;
+                        }
+                    }
+                    let final_source = producer
+                        .await
+                        .context(JoinSnafu)
+                        .map_err(BoxedError::new)?
+                        .map_err(BoxedError::new)?;
+                    window_max_series.set_max(final_source.num_series());
+                    let mut reader = final_source.read_series(0..final_source.num_series())?;
+                    while let Some(chunk) = reader.try_next().await? {
+                        if let Some(started) = first_chunk_started.take() {
+                            first_chunk_ns.add_duration(started.elapsed());
+                        }
+                        yield chunk;
+                    }
+                    output_metrics.mark_eof();
+                };
+                let stream = raw::from_stream(
+                    schema,
+                    label_source.clone(),
+                    SeriesOrdering::KeyThenTime,
+                    Box::pin(stream),
+                );
+                return Ok(Some(stream));
+            }
             let preparation = self
                 .check_scan_limit()
                 .map_err(BoxedError::new)
-                .map(|_| Some(preparation));
+                .and(Ok(Some(preparation)));
             let future = self.prepare_series_with_raw(
                 ctx,
                 metrics_set,
@@ -914,7 +997,7 @@ impl RegionScanner for SeriesScan {
                 preparation,
             );
             let labels = label_source.clone();
-            let stream = async_stream::try_stream! {
+            let stream = try_stream! {
                 let source = future.await?.ok_or_else(|| BoxedError::new(InvalidRecordBatchSnafu { reason: "columnar prepared capability disappeared" }.build()))?;
                 let n = source.num_series() as u128;
                 let start = (n * partition as u128 / partitions as u128) as usize;

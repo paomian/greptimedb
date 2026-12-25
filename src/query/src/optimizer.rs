@@ -31,11 +31,13 @@ pub mod promql_tsid_narrow_join;
 pub mod remove_duplicate;
 pub mod scan_hint;
 pub mod series_frame_output;
+pub(crate) mod share_percentiles;
 pub mod slice_agg_cache;
 pub(crate) mod sst_manifest_aggregate;
 pub mod string_normalization;
 #[cfg(test)]
 pub(crate) mod test_util;
+pub(crate) mod time_range_chunk;
 pub mod topk_filter_batch;
 pub mod transcribe_atat;
 pub mod type_conversion;

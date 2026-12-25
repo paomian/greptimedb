@@ -125,6 +125,9 @@ pub(crate) struct SeriesReadRequest {
 
 pub(crate) trait FormatReader: Send + Sync {
     fn schema(&self) -> SchemaRef;
+    fn supports_ordered_series(&self) -> bool {
+        false
+    }
     fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>>;
 }
 
@@ -141,6 +144,13 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) selection: SampleSelection,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
+    /// LastRow scans with proven disjoint source bounds (including memtables) may
+    /// decode only the last two selected values of a by-ID SST block with >2 selected
+    /// rows, strictly increasing timestamps, constant Put, and one projected non-null
+    /// shuffled Float64 field. Other blocks decode the full selection. If the last
+    /// selected block qualifies, the reader may skip earlier payloads for the same
+    /// series in that leaf.
+    pub(crate) last_row_block_tail: bool,
 }
 
 impl SamplesReadRequest {
