@@ -187,9 +187,15 @@ impl Server for GrpcServer {
             .option_layer(cors_layer)
             .into_inner();
 
+        const HTTP2_STREAM_WINDOW_SIZE: u32 = 8 * 1024 * 1024;
+        const HTTP2_CONNECTION_WINDOW_SIZE: u32 = 32 * 1024 * 1024;
+
         let mut builder = tonic::transport::Server::builder()
             .accept_http1(true)
             .http2_max_local_error_reset_streams(Some(HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS))
+            .initial_stream_window_size(HTTP2_STREAM_WINDOW_SIZE)
+            .initial_connection_window_size(HTTP2_CONNECTION_WINDOW_SIZE)
+            .http2_adaptive_window(Some(true))
             .layer(middleware_layer)
             .layer(tonic_web::GrpcWebLayer::new());
 
